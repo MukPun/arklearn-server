@@ -7,6 +7,7 @@ local crypt = require "skynet.crypt"
 local config = require "login_cfg"
 local socket = require "skynet.socket"
 local logger = require "log"
+local util = require "common.util"
 
 local db_proxy = nil
 local worker_pools = {}         -- {workeId -> workerServerId}
@@ -23,20 +24,22 @@ local function log(fmt, ...)
 end
 
 -- 登录处理
-local function login_handler(server, uid, secret)
+local function login_handler(server, uid, secret, fd)
     print(string.format("%s@%s is login, secret is %s", uid, server, crypt.hexencode(secret)))
 	local gameserver = assert(server_list[server], "Unknown server")        -- 获取角色目标服务器
 	-- only one can login, because disallow multilogin
 	local last = user_online[uid]       -- 查看玩家是否已经登录
 	if last then
         -- 顶号：踢掉旧连接
-		skynet.call(last.address, "lua", "kick", uid, last.subid)
+        log("顶号:%s", uid)
+		skynet.send(last.address, "lua", "kick", uid, last.subid)
+        user_online[uid] = nil
 	end
 	if user_online[uid] then
 		error(string.format("user %s is already online", uid))
 	end
-    -- 请求游戏服 进行登录请求
-	local subid = tostring(skynet.call(gameserver, "lua", "login", uid, secret))
+    -- 请求游戏服 进行登录请求 先发给游戏服对应的gateserver
+	local subid = tostring(skynet.call(gameserver, "lua", "login", uid, secret, fd))
     log("login_handler subid=%s, uid:%s", subid, uid)
     user_online[uid] = { address = gameserver, subid = subid , server = server}
 	return subid .. ":" .. uid
@@ -88,7 +91,7 @@ local function accept_handle(worker, fd, addr)
         user_login[uid] = true
     end
 
-	local ok, err = pcall(login_handler, server, uid, secret)
+	local ok, err = pcall(login_handler, server, uid, secret, fd)
 	-- unlock login
 	user_login[uid] = nil
     log("login_handle done ok:%s, err:%s", ok, err)
@@ -132,7 +135,11 @@ local function launchManager()
 
     -- 注册服务间调用处理器
 	skynet.dispatch("lua", function(_,source,command, ...)
-		skynet.ret(skynet.pack(CMD[command](...)))
+        if CMD[command] then
+            skynet.ret(skynet.pack(CMD[command](...)))
+        else
+            skynet.ret(skynet.pack(false, "unknown cmd:"..tostring(command)))
+        end
 	end)
 
     -- 初始化 Worker 池
@@ -159,4 +166,30 @@ end)
 -- 通常是服务器名 映射到 gate的服务句柄
 function CMD.register_gate(server, address)
 	server_list[server] = address
+end
+
+-- 调试入口
+function CMD.debug_get_var(var)
+    skynet.error("debug_get_var:", var)
+    if var == "user_online" then
+        skynet.error("debug_get_var user_online:", util.Dumpstr(user_online))
+        return util.Dumpstr(user_online)
+    elseif var == "user_login" then
+        skynet.error("debug_get_var user_login:", util.Dumpstr(user_login))
+        return util.Dumpstr(user_login)
+    else
+        return ""
+    end
+end
+
+function CMD.logout(uid, subid)
+    skynet.error(string.format("[Ark Login Manager] logout uid:%s ,subid=%d", uid, subid))
+    user_online[uid] = nil
+    return true
+end
+
+function CMD.disconnect(uid, subid)
+    skynet.error(string.format("[Ark Login Manager] disconnect uid:%s ,subid=%d", uid, subid))
+    user_online[uid] = nil
+    return true
 end

@@ -15,7 +15,7 @@ local servername
 
 -- login server disallow multi login, so login_handler never be reentry
 -- call by login server 从登录服务 调用
-function server.login_handler(uid, secret)
+function server.login_handler(uid, secret, fd)
 	if users[uid] then
 		error(string.format("%s is already login", uid))
 	end
@@ -34,7 +34,7 @@ function server.login_handler(uid, secret)
 	}
 
 	-- trash subid (no used)
-	local ok, err, allocated_agent = skynet.call(agent, "lua", "login", uid, id, secret)
+	local ok, err, allocated_agent = skynet.call(agent, "lua", "login", uid, id, secret, fd)
 	if not ok then
 		error(string.format("login %s failed: %s", uid, err))
 	end
@@ -52,35 +52,40 @@ end
 -- call by agent
 function server.logout_handler(uid, subid)
 	local u = users[uid]
+	skynet.error("logout_handler:", uid, "  subid:", subid)
 	if u then
 		local username = msgserver.username(uid, subid, servername)
 		assert(u.username == username)
 		msgserver.logout(u.username)
 		users[uid] = nil
-		-- if username_map[u.username] and username_map[u.username].agent then
-			-- table.insert(pool, username_map[u.username].agent)
-		-- end
 		username_map[u.username] = nil
-		skynet.call(loginservice, "lua", "logout",uid, subid)
+		skynet.send(loginservice, "lua", "logout", uid, subid)
 	end
 end
 
 -- call by login server
 function server.kick_handler(uid, subid)
 	local u = users[uid]
+	skynet.error("kick_handler:", uid, "  subid:", subid)
 	if u then
 		local username = msgserver.username(uid, subid, servername)
 		assert(u.username == username)
+		msgserver.logout(u.username)
+		users[uid] = nil
+		username_map[u.username] = nil
 		-- NOTICE: logout may call skynet.exit, so you should use pcall.
-		pcall(skynet.call, u.agent, "lua", "logout")
+		pcall(skynet.send, u.agent, "lua", "logout")
 	end
 end
 
 -- call by self (when socket disconnect)
 function server.disconnect_handler(username)
+	skynet.error("[Gate] disconnect_handler username:", username)
 	local u = username_map[username]
 	if u then
-		skynet.call(u.agent, "lua", "afk")
+		-- 断连后,由agent通知回logout_handler,再清空数据
+		local uid = u["uid"]
+		skynet.send(u.agent, "lua", "disconnect", uid)
 	end
 end
 

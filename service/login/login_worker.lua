@@ -115,6 +115,8 @@ skynet.start(function()
             else
                 skynet.ret(skynet.pack(false, msg))
             end
+		else
+			skynet.ret(skynet.pack(false, "unknown cmd:".. tostring(cmd)))
         end
     end)
 end)
