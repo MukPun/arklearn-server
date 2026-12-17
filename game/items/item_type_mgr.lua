@@ -14,6 +14,7 @@ function ItemTypeMgr.register(item_type, handler_table)
         skynet.error("重复注册道具处理器: " .. item_type)
         return
     end
+    skynet.error("[ItemTypeMgr]: registering type: " .. item_type)
     handlers[item_type] = handler_table
 end
 
