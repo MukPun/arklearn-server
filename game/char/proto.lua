@@ -3,6 +3,14 @@ local util = require("util")
 
 local char_proto = {}
 
+-- 客户端主动调用 登出账号
+function char_proto.logout(user_obj)
+    skynet.error("logout, uid:", user_obj:get_uid())
+    user_obj:kick_out("客户端主动调用")
+end
+
+
+
 function char_proto.getHomePagePlayerData(user_obj)
     skynet.error("getHomePagePlayerData, uid:", user_obj:get_uid())
     local home_page_data = {

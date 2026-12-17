@@ -12,8 +12,10 @@ function system_proto.handShake(user_obj)
 end
 
 -- 心跳协议,目前不知道做什么,就正常返回，告诉服务端正常即可。
+-- TODO 超过一定时间没有发心跳协议,就走下线流程
 function system_proto.heartBeat(user_obj)
     skynet.error("heartbeat uid=", user_obj:get_uid())
+    user_obj:ping()
     return {result = 2}
 end
 

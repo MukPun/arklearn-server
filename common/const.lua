@@ -1,10 +1,16 @@
 local const = {}
 
+const.login = {
+    PING_TIMEOUT = 20,              -- 心跳超时时间 单位/秒
+}
+
+
 const.loginState = {              -- 登录状态
     LOGIN_STATE_NONE = 0,           -- 未登录
     LOGIN_STATE_LOGINING = 1,       -- 登录中
     LOGIN_STATE_LOGIN_SUCCESS = 2,  -- 登录成功
     LOGIN_STATE_LOGIN_FAIL = 3,     -- 登录失败
+    LOGIN_STATE_LOGINING_OUT = 4,   -- 登出中 
 }
 
 -- 服务名

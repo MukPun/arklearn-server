@@ -32,7 +32,7 @@ heartBeat 2 {
 	}
 }
 
-register 3 {}
+logout 3 {}
 
 # 首屏数据
 getHomePagePlayerData 4 {

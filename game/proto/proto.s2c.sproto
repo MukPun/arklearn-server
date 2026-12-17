@@ -9,3 +9,9 @@ push 10001 {
 		text 0 : string
 	}
 }
+
+s2c_kick_out 10002{
+	request {
+		msg 0 : string
+	}
+}
