@@ -5,6 +5,7 @@ local sprotoloader = require "sprotoloader"
 local dispatcher = require "dispatcher"
 local logger = require "log"
 local User = require "game.char.user"
+local socket = require "skynet.socket"
 local c2s_sproto
 local host
 local request
@@ -17,7 +18,7 @@ skynet.register_protocol { -- 注册client类型消息的处理方式
 }
 
 local function log(fmt, ...)
-    logger.format("[Agent ]" .. fmt, ...)
+    logger.format("[Agent]" .. fmt, ...)
 end
 
 -- Agent类
@@ -30,9 +31,11 @@ function Agent.new()
     obj.gate = nil              -- gate 服务句柄
     obj.socketFd = nil          -- socket 唯一id
     obj.uid = nil
+    obj.subid = nil             -- 登录服分配的唯一id
     obj.user = nil              -- User 对象(加载/持久化玩家数据)
     obj.state = const.loginState.LOGIN_STATE_NONE      -- Agent 状态 未登录、登录中、登录成功、登录失败
     obj.dispatcher = nil        -- 协议分发
+    obj.client_fd = nil         -- 客户端fd, 用于发送协议给客户端
     return setmetatable(obj, Agent)
 end
 
@@ -40,19 +43,35 @@ function Agent:get_user()
     return self.user
 end
 
+function Agent:set_state(state)
+    self.state = state
+end
+
 -- Agent初始化入口
-function Agent:start(source, uid, sid, secret, mgr_addr)
-    skynet.error(source, uid, sid, secret, mgr_addr)
+function Agent:start(source, uid, subid, secret, mgr_addr, client_fd)
+    skynet.error(source, uid, subid, secret, mgr_addr)
     self.gate = source
     self.uid = uid
+    self.subid = subid
     self.mgr_addr = mgr_addr
-    log("uid is :", uid, "sid is :", sid)
+    self.client_fd = client_fd
+    self:set_state(const.loginState.LOGIN_STATE_LOGINING)
+    log("uid:%s, subid:%s", uid, subid)
 
     -- 加载玩家数据(userObj 接管持久化:从 entities collection 拉,set/get 全部走 self.user)
     self.user = User.new(self.uid)
+    self.user:set_session({
+        send = function (name, args, session)
+            self:send_request(name, args, session)
+        end,
+        on_logout = function (msg)
+            self:on_user_logout(msg)
+        end
+})
     local load_ok, err = self.user:load()
     if not load_ok then
         -- 数据加载失败, 则拒绝登录, 避免污染数据
+        self:set_state(const.loginState.LOGIN_STATE_LOGIN_FAIL)
         error("user load error! reason: " .. tostring(err))
     end
 
@@ -62,7 +81,28 @@ function Agent:start(source, uid, sid, secret, mgr_addr)
     request = host:attach(sprotoloader.load(2))       -- 用于s2c主动发送协议时,打包数据
     self.dispatcher_obj = dispatcher.new(c2s_sproto)
     self.dispatcher_obj:register_all_handlers()
+    self:set_state(const.loginState.LOGIN_STATE_LOGIN_SUCCESS)
     return true
+end
+
+-- 玩家登出逻辑 通常由外部服务调用
+function Agent:logout(msg)
+    log("Agent:logout msg=%s, uid=%s", msg, self.uid)
+    local logout_msg = msg or "玩家登出"
+    self:set_state(const.loginState.LOGIN_STATE_LOGINING_OUT)
+    self.user:kick_out(logout_msg)
+    return true
+end
+
+-- user 完成登出流程后回调 
+function Agent:on_user_logout(msg)
+    log("on_user_logout msg=%s, uid=%s", msg, self.uid)
+    self:set_state(const.loginState.LOGIN_STATE_NONE)
+    -- 通知 agent_mgr 注销
+    self.user = nil
+    skynet.call(self.mgr_addr, "lua", "on_user_logout", self.uid, self.subid)
+    -- 销毁Agent服务
+    skynet.exit()
 end
 
 function Agent:query_player_data(uid)
@@ -84,17 +124,19 @@ function Agent:handle_game_message(cmd, ...)
     return {error_code = 1003, message = "unknown command"}
 end
 
-function Agent:logout()
-    -- 用 userObj 全量落盘(close 内部走 save_all)
+-- 由login 通过 gate 调用 通常是登录阶段发现顶号时进行处理
+-- @param uid 角色唯一 ID
+function Agent:kick_handler(uid, msg)
+    msg = msg or "其他服务服请求 角色下线"
     if self.user and self.user:is_loaded() then
-        local ok, err = self.user:close()
-        if not ok then
-            skynet.error("Agent:logout user close failed:", err)
-        end
+        self.user:kick_out(msg)
     end
+    -- 由于登录成功后user.agent就会由agent切换到manager, 所以gate通知不到agent_mgr，需要agent通知
     -- 通知 Agent Mgr
-    skynet.call(self.mgr_addr, "lua", "logout", self.uid)
+    skynet.call(self.mgr_addr, "lua", "kick_handler", self.uid)
+    return true
 end
+
 
 
 function Agent:client_dispatch(msg)
@@ -106,6 +148,12 @@ function Agent:client_dispatch(msg)
     --   args = 解码后的 table(REQUEST 时是请求参数,RESPONSE 时是响应数据)
     --   gen_response = 编码 RESPONSE 的 closure(REQUEST 时)
     --   ud = 用户数据
+    if self.state ~= const.loginState.LOGIN_STATE_LOGIN_SUCCESS then
+        -- 未登录 or 登出中 都拦截协议
+        skynet.ignoreret()
+        return
+    end
+
     local _, protoname, args, gen_response = host:dispatch(msg)
     if not protoname then
         skynet.ignoreret()
@@ -139,19 +187,33 @@ function Agent:client_dispatch(msg)
 end
 
 
+local function send_package(client_fd, pack)
+	local package = string.pack(">s2", pack)
+	socket.write(client_fd, package)
+end
+
+-- 发送协议给客户端
+function Agent:send_request(name, args, session)
+    local pack = request(name, args, session)
+    send_package(self.client_fd, pack)
+end
+
 
 function Agent.CMD:start(source, uid, sid, secret, mgr_addr)
     return self:start(source, uid, sid, secret, mgr_addr)
 end
 
-
-function Agent.CMD:afk()
-    -- TODO: 标记玩家离线、清理资源
+-- call bay gate (when socket disconnect)
+function Agent.CMD:disconnect(uid)
+    log("agent afk")
+    self:logout("客户端通断链")
     return true
 end
 
-function Agent.CMD:logout()
-    return self:logout()
+-- call bay gate (when 顶号)
+function Agent.CMD:kick_handler(uid)
+   self:logout("外部服务调用踢玩家下线")
+    return true
 end
 
 
@@ -164,6 +226,8 @@ skynet.start(function()
         if f then
             if session > 0 then
                 skynet.ret(skynet.pack(f(agentObj, ...)))
+            else
+                f(agentObj, ...)
             end
         end
     end)
