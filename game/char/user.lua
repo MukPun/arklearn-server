@@ -20,7 +20,9 @@
 
 local skynet = require "skynet"
 local const = require "const"
+local log = require "log"
 local component_registry = require "char.component_registry"
+local util = require "util"
 require("game.char.component_list") -- 注册所有组件到 register
 
 -- 每个 fields 对应 mongodb的一个字段 角色的数据存在 entities 表里
@@ -30,6 +32,7 @@ local SAVE_KEY = {
     -- 玩家基础数据
     "uid", "name", "level", "exp", "max_exp",
     "reason", "max_reason",                  -- 理智(体力值)
+    "login_time", "logout_time",
     -- 系统数据
     "items_data",               -- 物品系统
     -- "char_data",                -- 干员系统
@@ -54,11 +57,18 @@ function User.new(uid)
     self._dirty       = {}          -- {fields = true}          有变化的数据 下一次存盘时进行存盘
     self._saving      = false       -- 防止 save 并发
     self._data        = {}          -- 数据 [fields = {系统数据}]
+    self._session     = {}          -- 给agent注册的会话接口
     self._components  = {}          -- 组件对象
-    self:_setUpComponents()         -- 挂载组件
+    self:_set_up_components()         -- 挂载组件
+    self:ping()                     -- ping自己一次 初始化心跳
+    self:_start_timer()              -- 初始化定时器
     return self
 end
 
+function User:log(msg, ...)
+    local msg = string.format("uid:%s|", self.uid) .. msg
+    log(msg, ...)
+end
 
 function User:set_var(key, value)
     --  不支持删除字段
@@ -122,6 +132,24 @@ function User:get_safe_data()
     return data
 end
 
+function User:set_session(session)
+    self._session = session
+end
+
+-- 发送协议给客户端的函数
+function User:get_send_func()
+    return self._session["send"]
+end
+
+function User:set_send_func(func)
+    self._session["send"] = func
+end
+
+-- 登出成功后回调agent的函数 
+function User:get_on_logout()
+    return self._session["on_logout"]
+end
+
 -- 注册组件对象
 function User:attach(name, comp_obj)
     self._components[name] = comp_obj
@@ -132,15 +160,22 @@ function User:get_component(name)
     return self._components[name]
 end
 
-function User:_setUpComponents()
+function User:_set_up_components()
     for name, factory_func in pairs(component_registry.get_registry()) do
-        local comp = factory_func(self.uid, function ()
+        local comp_obj = factory_func(self.uid, function ()
             return self
         end)
-        self:attach(name, comp)
+        self:attach(name, comp_obj)
     end
 end
 
+function User:_destory_all_components()
+    for name, comp_obj in pairs(self._components) do
+        if comp_obj then
+            comp_obj:on_destory(self)
+        end
+    end
+end
 -- #####################################  SAVE START   #####################################
 
 
@@ -319,6 +354,126 @@ function User:close()
     self._loaded = false
     return ok, err
 end
+
+
+-- #####################################  登出 START   #####################################
+
+-- 登出唯一入口
+function User:kick_out(reason)
+    self:log("user kick_out reason: %s", reason)
+    if self:get_send_func() then
+        -- 通知客户端下线
+        self:call_client_method("s2c_kick_out", {msg = reason})
+        self:set_send_func(nil)
+    end
+    self:_do_destroy(reason)
+end
+
+function User:_do_destroy(reason)
+    -- 打标记
+    if self.isdestroty or self.isdestroying then
+        return
+    end
+    self.isdestroying = true
+
+    -- 1、业务收尾
+    -- 调用组件的移除逻辑
+    self:_destory_all_components()
+
+    -- 2、资源清理
+    -- 移除定时器
+    if self._tick_timer then
+        skynet.remove_timeout(self._tick_timer)
+        self._tick_timer = nil
+    end
+
+    -- 3、数据落地
+    local ret, err_msg = self:close()
+    if ret then
+        -- 存盘成功
+        self:log("logout save success.")
+    else
+        -- 存盘失败，直接丢弃，不卡流程
+        local save_doc = _build_persistent_data(self)
+        self:log(string.format("logout save fail. msg=%s, save_doc=%s", err_msg, util.Dumpstr(save_doc)))
+    end
+
+    -- 4、通知上层
+    -- 调用agent回调函数
+    local agent_call_back_func = self:get_on_logout()
+    if agent_call_back_func then
+        agent_call_back_func(reason)
+    end
+    self:log("logout done")
+end
+
+
+-- 客户端断线处理
+function User:on_lose_client()
+    -- TODO 组件可以在这里监听断线
+    self:kick_out("on lose client")
+end
+
+-- #####################################  登出 END   #####################################
+
+
+-- #####################################  定时器 Start   #####################################
+
+function User:_start_timer()
+    log("in _start_timer")
+    -- 开发环境先缩短检验间隔
+    _, self._tick_timer = skynet.timeout(1, function ()
+        self:tick()
+    end)
+end
+
+function User:tick()
+
+    if skynet.have_timeout(self._tick_timer) then
+        skynet.remove_timeout(self._tick_timer)
+    end
+    _, self._tick_timer = skynet.timeout(300, function ()
+        self:tick()
+    end)
+
+    log("[%s]user tick. now=%s", os.date("%Y-%m-%d %H:%M:%S", math.floor(skynet.time())), skynet.now())
+    if self.isdestroty then
+        log("user destroied but timer still here!")
+        return
+    end
+    if self.isdestroying then
+        log("user destroying but timer still here!")
+        return
+    end
+    if self:is_ping_time_out() then
+        self:on_lose_client()
+    end
+end
+
+function User:ping()
+    self:set_var("ping_ti", (skynet.now()))
+end
+
+function User:is_ping_time_out()
+    local left = ((skynet.now())- (self:get_var("ping_ti")))/100
+    log("[%s]is_ping_time_out :%s, time_out_const=%s", os.date("%Y-%m-%d %H:%M:%S", math.floor(skynet.time())), left, const.login.PING_TIMEOUT)
+    return ((skynet.now())- (self:get_var("ping_ti")))/100 >= const.login.PING_TIMEOUT
+end
+
+-- #####################################  定时器 END   #####################################
+
+
+
+-- #####################################  RPC START   #####################################
+
+function User:call_client_method(protocol_name, args)
+    if self._send_func then
+        self._send_func(protocol_name, args)
+    end
+end
+-- #####################################  RPC END   #####################################
+
+
 
 -- 暴露 SAVE_KEY 给外部(只读),便于调试 / 文档
 User._save_key          = SAVE_KEY
